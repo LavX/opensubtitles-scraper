@@ -458,6 +458,325 @@ class TestThreadSafety:
         # Key assertion: only ONE solve call should have been made
         assert solve_call_count == 1, f"Expected 1 solve call, got {solve_call_count}"
 
+    def test_concurrent_different_urls_isolated_via_injected_cookies(self):
+        """A thread waiting on another thread's solve for a different URL must
+        never receive the other URL's HTML; it fetches its own URL using the
+        injected cookies."""
+        sm = SessionManager()
+        sm.min_request_interval = 0
+        sm._rate_limit_per_minute = 9999
+        sm.get_session()
+
+        url_a = "https://www.opensubtitles.org/en/search/imdbid-0133093"
+        url_b = "https://www.opensubtitles.org/en/search/imdbid-0111161"
+
+        solve_started = threading.Event()
+        release_solve = threading.Event()
+        solve_urls = []
+        solve_lock = threading.Lock()
+
+        def fake_solve(url):
+            with solve_lock:
+                solve_urls.append(url)
+            solve_started.set()
+            assert release_solve.wait(timeout=5)
+            return {
+                "html": f"<html>Solved page for {url}</html>",
+                "url": url,
+                "status": 200,
+                "cookies": [
+                    {
+                        "name": "cf_clearance",
+                        "value": "fresh-token",
+                        "domain": ".opensubtitles.org",
+                    }
+                ],
+                "user_agent": "Mozilla/5.0 Solved UA",
+            }
+
+        session_requests = []
+
+        def fake_session_request(method, url, **kwargs):
+            session_requests.append((method, url, sm.session.cookies.get("cf_clearance")))
+            resp = Response()
+            resp.status_code = 200
+            resp.url = url
+            resp.headers["Content-Type"] = "text/html; charset=utf-8"
+            resp._content = f"<html>Session page for {url}</html>".encode("utf-8")
+            return resp
+
+        sm._solve_with_flaresolverr = fake_solve
+
+        results = {}
+        errors = {}
+
+        def worker(key, target_url):
+            try:
+                results[key] = sm._fallback_to_flaresolverr(target_url)
+            except Exception as exc:
+                errors[key] = exc
+
+        with patch.object(sm.session, "request", side_effect=fake_session_request):
+            t1 = threading.Thread(target=worker, args=("a", url_a))
+            t1.start()
+            assert solve_started.wait(timeout=5)
+
+            t2 = threading.Thread(target=worker, args=("b", url_b))
+            t2.start()
+            # Give t2 time to register as a waiter on t1's in-flight solve
+            time_module.sleep(0.05)
+            release_solve.set()
+
+            t1.join(timeout=5)
+            t2.join(timeout=5)
+
+        assert not errors, f"Errors: {errors}"
+        assert set(results.keys()) == {"a", "b"}
+        assert results["a"].url == url_a
+        assert f"Solved page for {url_a}" in results["a"].text
+        assert results["b"].url == url_b
+        assert f"Session page for {url_b}" in results["b"].text
+        assert url_a not in results["b"].text
+        assert solve_urls == [url_a]
+        assert session_requests == [("GET", url_b, "fresh-token")]
+
+    def test_concurrent_different_urls_solves_own_url_when_cookies_rejected(self):
+        """When another thread solved a different URL and its cookies do not
+        clear the challenge for the waiter's URL, the waiter solves its own URL."""
+        sm = SessionManager()
+        sm.min_request_interval = 0
+        sm._rate_limit_per_minute = 9999
+        sm.get_session()
+
+        url_a = "https://www.opensubtitles.org/en/search/imdbid-0000001"
+        url_b = "https://www.opensubtitles.org/en/search/imdbid-0000002"
+
+        first_solve_started = threading.Event()
+        release_first_solve = threading.Event()
+        solve_urls = []
+        solve_lock = threading.Lock()
+
+        def fake_solve(url):
+            with solve_lock:
+                solve_urls.append(url)
+                is_first = len(solve_urls) == 1
+            if is_first:
+                first_solve_started.set()
+                assert release_first_solve.wait(timeout=5)
+            return {
+                "html": f"<html>Solved page for {url}</html>",
+                "url": url,
+                "status": 200,
+                "cookies": [
+                    {
+                        "name": "cf_clearance",
+                        "value": "token",
+                        "domain": ".opensubtitles.org",
+                    }
+                ],
+                "user_agent": "Mozilla/5.0 Solved UA",
+            }
+
+        def challenge_session_request(method, url, **kwargs):
+            resp = Response()
+            resp.status_code = 403
+            resp.url = url
+            resp.headers["cf-ray"] = "ray-123"
+            resp._content = b"Cloudflare challenge"
+            return resp
+
+        sm._solve_with_flaresolverr = fake_solve
+
+        results = {}
+        errors = {}
+
+        def worker(key, target_url):
+            try:
+                results[key] = sm._fallback_to_flaresolverr(target_url)
+            except Exception as exc:
+                errors[key] = exc
+
+        with patch.object(sm.session, "request", side_effect=challenge_session_request):
+            t1 = threading.Thread(target=worker, args=("a", url_a))
+            t1.start()
+            assert first_solve_started.wait(timeout=5)
+
+            t2 = threading.Thread(target=worker, args=("b", url_b))
+            t2.start()
+            time_module.sleep(0.05)
+            release_first_solve.set()
+
+            t1.join(timeout=5)
+            t2.join(timeout=5)
+
+        assert not errors, f"Errors: {errors}"
+        assert results["a"].url == url_a
+        assert f"Solved page for {url_a}" in results["a"].text
+        assert results["b"].url == url_b
+        assert f"Solved page for {url_b}" in results["b"].text
+        assert solve_urls == [url_a, url_b]
+
+    def test_timed_out_waiter_never_receives_stale_result(self):
+        """A waiter whose wait times out must raise CloudflareError and never
+        return a cached HTML result from an earlier solve."""
+        sm = SessionManager()
+        sm.min_request_interval = 0
+        sm._rate_limit_per_minute = 9999
+        sm._flaresolverr_wait_timeout = 0.05
+
+        url_initial = "https://www.opensubtitles.org/en/search/imdbid-1111111"
+
+        # Step 1: complete an earlier solve
+        with patch.object(
+            sm,
+            "_solve_with_flaresolverr",
+            return_value={
+                "html": "<html>STALE EARLIER PAGE</html>",
+                "url": url_initial,
+                "status": 200,
+                "cookies": [
+                    {"name": "cf_clearance", "value": "old", "domain": ".opensubtitles.org"}
+                ],
+                "user_agent": "Mozilla/5.0 Old",
+            },
+        ):
+            initial_resp = sm._fallback_to_flaresolverr(url_initial)
+        assert "STALE EARLIER PAGE" in initial_resp.text
+
+        # Step 2: cookies expire/clear; a new slow solve starts in flight
+        sm._flaresolverr_cookies = []
+        sm._flaresolverr_user_agent = None
+
+        solve_started = threading.Event()
+        release_slow_solve = threading.Event()
+
+        def slow_solve(url):
+            solve_started.set()
+            release_slow_solve.wait(timeout=5)
+            return {
+                "html": f"<html>Fresh page for {url}</html>",
+                "url": url,
+                "status": 200,
+                "cookies": [
+                    {"name": "cf_clearance", "value": "new", "domain": ".opensubtitles.org"}
+                ],
+                "user_agent": "Mozilla/5.0 New",
+            }
+
+        sm._solve_with_flaresolverr = slow_solve
+
+        slow_errors = []
+
+        def slow_worker():
+            try:
+                sm._fallback_to_flaresolverr(url_initial)
+            except Exception as exc:
+                slow_errors.append(exc)
+
+        t1 = threading.Thread(target=slow_worker)
+        t1.start()
+        assert solve_started.wait(timeout=5)
+
+        try:
+            with pytest.raises(CloudflareError, match="Timed out waiting"):
+                sm._fallback_to_flaresolverr(url_initial)
+        finally:
+            release_slow_solve.set()
+            t1.join(timeout=5)
+
+        assert not slow_errors, f"Unexpected errors from slow solver: {slow_errors}"
+
+    def test_waiter_after_failed_solve_does_not_receive_stale_result(self):
+        """If an in-flight solve fails after an earlier solve had succeeded,
+        a waiting thread must not receive the earlier solve's stale HTML."""
+        sm = SessionManager()
+        sm.min_request_interval = 0
+        sm._rate_limit_per_minute = 9999
+
+        url = "https://www.opensubtitles.org/en/search/imdbid-2222222"
+
+        # Step 1: earlier solve succeeds
+        with patch.object(
+            sm,
+            "_solve_with_flaresolverr",
+            return_value={
+                "html": "<html>STALE RESULT</html>",
+                "url": url,
+                "status": 200,
+                "cookies": [
+                    {"name": "cf_clearance", "value": "old", "domain": ".opensubtitles.org"}
+                ],
+                "user_agent": "Mozilla/5.0 Old",
+            },
+        ):
+            first = sm._fallback_to_flaresolverr(url)
+        assert "STALE RESULT" in first.text
+
+        # Step 2: cookies cleared; next solve fails while a waiter is blocked on it
+        sm._flaresolverr_cookies = []
+        sm._flaresolverr_user_agent = None
+
+        solve_started = threading.Event()
+        release_failing_solve = threading.Event()
+        call_num = 0
+        call_lock = threading.Lock()
+
+        def flaky_solve(target_url):
+            nonlocal call_num
+            with call_lock:
+                call_num += 1
+                n = call_num
+            if n == 1:
+                solve_started.set()
+                assert release_failing_solve.wait(timeout=5)
+                raise CloudflareError("FlareSolverr transient failure")
+            return {
+                "html": "<html>FRESH RETRY RESULT</html>",
+                "url": target_url,
+                "status": 200,
+                "cookies": [
+                    {"name": "cf_clearance", "value": "fresh", "domain": ".opensubtitles.org"}
+                ],
+                "user_agent": "Mozilla/5.0 Fresh",
+            }
+
+        sm._solve_with_flaresolverr = flaky_solve
+
+        t1_errors = []
+        t2_results = []
+        t2_errors = []
+
+        def failing_worker():
+            try:
+                sm._fallback_to_flaresolverr(url)
+            except Exception as exc:
+                t1_errors.append(exc)
+
+        def waiting_worker():
+            try:
+                t2_results.append(sm._fallback_to_flaresolverr(url))
+            except Exception as exc:
+                t2_errors.append(exc)
+
+        t1 = threading.Thread(target=failing_worker)
+        t1.start()
+        assert solve_started.wait(timeout=5)
+
+        t2 = threading.Thread(target=waiting_worker)
+        t2.start()
+        time_module.sleep(0.05)
+        release_failing_solve.set()
+
+        t1.join(timeout=5)
+        t2.join(timeout=5)
+
+        assert len(t1_errors) == 1
+        assert isinstance(t1_errors[0], CloudflareError)
+        assert not t2_errors, f"Unexpected errors from waiter: {t2_errors}"
+        assert len(t2_results) == 1
+        assert "FRESH RETRY RESULT" in t2_results[0].text
+        assert "STALE RESULT" not in t2_results[0].text
+
     def test_rate_limiter_thread_safe(self):
         """Two concurrent calls should not bypass rate limiting."""
         sm = SessionManager()
