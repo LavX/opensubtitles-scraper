@@ -633,25 +633,32 @@ class CloudScraper(Session):
                 new_cipher_suite = ':'.join(selected_ciphers)
 
                 if new_cipher_suite != self.cipherSuite:
-                    self.cipherSuite = new_cipher_suite
-
-                    # Update the HTTPS adapter with new cipher suite
+                    # Update the HTTPS adapter with new cipher suite, preserving
+                    # any retry strategy and connection pool settings configured on it.
                     old_adapter = self.adapters.get('https://')
-                    self.mount(
-                        'https://',
-                        CipherSuiteAdapter(
-                            cipherSuite=self.cipherSuite,
-                            ecdhCurve=self.ecdhCurve,
-                            server_hostname=self.server_hostname,
-                            source_address=self.source_address,
-                            ssl_context=self.ssl_context
-                        )
-                    )
+                    adapter_kwargs = {
+                        'cipherSuite': new_cipher_suite,
+                        'ecdhCurve': self.ecdhCurve,
+                        'server_hostname': self.server_hostname,
+                        'source_address': self.source_address,
+                        'ssl_context': self.ssl_context,
+                    }
+                    if isinstance(old_adapter, HTTPAdapter):
+                        adapter_kwargs['pool_connections'] = old_adapter._pool_connections
+                        adapter_kwargs['pool_maxsize'] = old_adapter._pool_maxsize
+                        adapter_kwargs['max_retries'] = old_adapter.max_retries
+                        adapter_kwargs['pool_block'] = old_adapter._pool_block
+
+                    new_adapter = CipherSuiteAdapter(**adapter_kwargs)
+                    self.cipherSuite = new_cipher_suite
+                    self.mount('https://', new_adapter)
 
                     # Close the replaced adapter: it is never garbage collected
                     # (its ssl_context holds a bound method back to it), so its
                     # pooled keep-alive sockets would otherwise leak forever.
-                    if old_adapter is not None:
+                    if old_adapter is not None and all(
+                        adapter is not old_adapter for adapter in self.adapters.values()
+                    ):
                         old_adapter.close()
 
                     if self.debug:

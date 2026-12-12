@@ -59,7 +59,8 @@ class SessionManager:
         self._flaresolverr_solve_lock = threading.Lock()
         self._flaresolverr_solving = False
         self._flaresolverr_solve_done = threading.Event()
-        self._flaresolverr_last_result = None
+        self._flaresolverr_active_solve: Optional[Dict[str, Any]] = None
+        self._flaresolverr_wait_timeout = 90
         # Pre-compute FlareSolverr host for URL allowlist validation
         _parsed_fs = _urlparse(self.flaresolverr_url) if self.flaresolverr_url else None
         self._flaresolverr_extra_hosts = (
@@ -94,15 +95,32 @@ class SessionManager:
                 raise_on_status=False
             )
 
-            adapter = HTTPAdapter(
+            http_adapter = HTTPAdapter(
+                pool_connections=MAX_POOL_CONNECTIONS,
+                pool_maxsize=MAX_POOL_SIZE,
+                max_retries=retry_strategy,
+                pool_block=True
+            )
+            https_adapter = cloudscraper.CipherSuiteAdapter(
+                cipherSuite=session.cipherSuite,
+                ecdhCurve=session.ecdhCurve,
+                server_hostname=session.server_hostname,
+                source_address=session.source_address,
+                ssl_context=session.ssl_context,
                 pool_connections=MAX_POOL_CONNECTIONS,
                 pool_maxsize=MAX_POOL_SIZE,
                 max_retries=retry_strategy,
                 pool_block=True
             )
 
-            session.mount("http://", adapter)
-            session.mount("https://", adapter)
+            old_http_adapter = session.adapters.get("http://")
+            old_https_adapter = session.adapters.get("https://")
+            session.mount("http://", http_adapter)
+            session.mount("https://", https_adapter)
+            if old_http_adapter is not None:
+                old_http_adapter.close()
+            if old_https_adapter is not None:
+                old_https_adapter.close()
 
             session.verify = True
             session.timeout = self.timeout
@@ -401,68 +419,148 @@ class SessionManager:
         resp._content = html.encode("utf-8")
         return resp
 
-    def _fallback_to_flaresolverr(self, url: str):
-        """Solve a Cloudflare challenge via FlareSolverr and return the response."""
-        should_solve = False
-        cookies_exist = False
-        with self._flaresolverr_solve_lock:
-            if self._flaresolverr_solving:
-                # Another thread is already solving — we'll wait outside the lock
-                pass
-            elif self._flaresolverr_cookies:
-                # Cookies already available from a previous solve
-                cookies_exist = True
-            else:
-                should_solve = True
-                self._flaresolverr_solving = True
-                self._flaresolverr_solve_done.clear()
+    def _start_flaresolverr_solve_locked(self, url: str) -> Dict[str, Any]:
+        """Register a new in-flight FlareSolverr solve. Caller must hold _flaresolverr_solve_lock."""
+        active_solve: Dict[str, Any] = {
+            "event": threading.Event(),
+            "requested_url": url,
+            "result": None,
+        }
+        self._flaresolverr_active_solve = active_solve
+        self._flaresolverr_solving = True
+        self._flaresolverr_solve_done.clear()
+        return active_solve
 
-        # Try reusing existing cookies outside the lock to avoid blocking
-        if cookies_exist:
-            logger.info("Another thread already solved the challenge, reusing cookies")
-            session = self.get_session()
-            try:
-                resp = session.request("GET", url, timeout=(10, min(self.timeout, 15)))
-                if not self._is_cloudflare_challenge(resp):
-                    resp.raise_for_status()
-                    return resp
-            except Exception:
-                pass  # Cookies are stale, need to re-solve
-            with self._flaresolverr_solve_lock:
-                should_solve = True
-                self._flaresolverr_solving = True
-                self._flaresolverr_solve_done.clear()
+    def _try_request_with_injected_cookies(self, url: str):
+        """Fetch url using the session's current cookies.
 
-        if not should_solve:
-            # Wait for the other thread to finish solving
-            self._flaresolverr_solve_done.wait(timeout=90)
-            # Reuse the result that the solving thread stored
-            logger.info("Reusing FlareSolverr result from another thread's solve")
-            with self._flaresolverr_solve_lock:
-                cached = self._flaresolverr_last_result
-            if cached:
-                resp = self._create_response_from_html(
-                    cached["html"], cached.get("url", url), cached.get("status", 200)
-                )
-                return resp
-            # Fallback: try a real request with the injected cookies
-            session = self.get_session()
+        Returns the Response if the request succeeds without hitting a
+        Cloudflare challenge, or None if cookies did not clear the challenge.
+        """
+        session = self.get_session()
+        try:
             resp = session.request("GET", url, timeout=(10, min(self.timeout, 15)))
-            resp.raise_for_status()
-            return resp
+            if not self._is_cloudflare_challenge(resp):
+                resp.raise_for_status()
+                return resp
+            try:
+                resp.close()
+            except Exception:
+                pass
+        except Exception as e:
+            logger.debug("Direct request with FlareSolverr cookies failed for %s: %s", url, e)
+        return None
 
+    def _execute_flaresolverr_solve(self, url: str, active_solve: Dict[str, Any]):
+        """Run FlareSolverr while owning active_solve, publish result, and wake waiters."""
         try:
             result = self._solve_with_flaresolverr(url)
             self._inject_flaresolverr_cookies(result["cookies"], result["user_agent"])
             with self._flaresolverr_solve_lock:
-                self._flaresolverr_last_result = result
-            resp = self._create_response_from_html(result["html"], result["url"], result["status"])
+                active_solve["result"] = result
+            resp = self._create_response_from_html(
+                result["html"], result["url"], result["status"]
+            )
             resp.raise_for_status()
             return resp
         finally:
             with self._flaresolverr_solve_lock:
-                self._flaresolverr_solving = False
+                if self._flaresolverr_active_solve is active_solve:
+                    self._flaresolverr_active_solve = None
+                    self._flaresolverr_solving = False
+                active_solve["event"].set()
                 self._flaresolverr_solve_done.set()
+
+    def _fallback_to_flaresolverr(self, url: str):
+        """Solve a Cloudflare challenge via FlareSolverr and return the response."""
+        active_solve = None
+        in_flight = None
+        cookies_exist = False
+        with self._flaresolverr_solve_lock:
+            if self._flaresolverr_active_solve is not None:
+                # Another thread is already solving; wait outside the lock
+                in_flight = self._flaresolverr_active_solve
+            elif self._flaresolverr_cookies:
+                # Cookies already available from a previous solve
+                cookies_exist = True
+            else:
+                active_solve = self._start_flaresolverr_solve_locked(url)
+
+        # Try reusing existing cookies outside the lock to avoid blocking
+        if cookies_exist:
+            logger.info("Another thread already solved the challenge, reusing cookies")
+            resp = self._try_request_with_injected_cookies(url)
+            if resp is not None:
+                return resp
+            with self._flaresolverr_solve_lock:
+                if self._flaresolverr_active_solve is not None:
+                    in_flight = self._flaresolverr_active_solve
+                else:
+                    active_solve = self._start_flaresolverr_solve_locked(url)
+
+        if in_flight is not None:
+            completed = in_flight["event"].wait(timeout=self._flaresolverr_wait_timeout)
+            if not completed:
+                raise CloudflareError(
+                    f"Timed out waiting for in-flight FlareSolverr solve for {url}"
+                )
+
+            with self._flaresolverr_solve_lock:
+                cached = in_flight["result"]
+                solved_requested_url = in_flight["requested_url"]
+
+            if cached is not None and solved_requested_url == url:
+                logger.info("Reusing FlareSolverr result from another thread's solve")
+                resp = self._create_response_from_html(
+                    cached["html"], cached.get("url", url), cached.get("status", 200)
+                )
+                resp.raise_for_status()
+                return resp
+
+            # Another thread solved a different URL (or its solve failed).
+            # If cookies were injected, fetch our own URL with the session.
+            if cached is not None:
+                logger.info(
+                    "Another thread solved %s; fetching %s with injected cookies",
+                    solved_requested_url,
+                    url,
+                )
+                resp = self._try_request_with_injected_cookies(url)
+                if resp is not None:
+                    return resp
+
+            # Cookies did not clear the challenge for our URL (or the earlier
+            # solve failed). Wait if another solve started in the meantime, then
+            # solve for our own URL.
+            deadline = time.monotonic() + self._flaresolverr_wait_timeout
+            while True:
+                with self._flaresolverr_solve_lock:
+                    if self._flaresolverr_active_solve is None:
+                        active_solve = self._start_flaresolverr_solve_locked(url)
+                        break
+                    next_in_flight = self._flaresolverr_active_solve
+
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not next_in_flight["event"].wait(timeout=remaining):
+                    raise CloudflareError(
+                        f"Timed out waiting for in-flight FlareSolverr solve for {url}"
+                    )
+
+                with self._flaresolverr_solve_lock:
+                    next_cached = next_in_flight["result"]
+                    next_requested_url = next_in_flight["requested_url"]
+
+                if next_cached is not None and next_requested_url == url:
+                    logger.info("Reusing FlareSolverr result from another thread's solve")
+                    resp = self._create_response_from_html(
+                        next_cached["html"],
+                        next_cached.get("url", url),
+                        next_cached.get("status", 200),
+                    )
+                    resp.raise_for_status()
+                    return resp
+
+        return self._execute_flaresolverr_solve(url, active_solve)
 
     def make_request(self, method: str, url: str, **kwargs) -> cloudscraper.requests.Response:
         """Make a request with Cloudflare challenge fallback via FlareSolverr."""
