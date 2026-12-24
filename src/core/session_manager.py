@@ -16,7 +16,7 @@ from urllib.parse import urlparse as _urlparse
 from .anubis_solver import is_anubis_challenge, invalidate_cached_cookies, solve_anubis_challenge
 
 from ..utils.exceptions import CloudflareError, ScrapingError, ServiceUnavailableError
-from ..utils.url_validator import validate_target_url
+from ..utils.url_validator import validate_response_url, validate_target_url
 
 logger = logging.getLogger(__name__)
 
@@ -261,6 +261,9 @@ class SessionManager:
         import requests as plain_requests
         from urllib.parse import urlparse
 
+        validate_target_url(original_url)
+        validate_target_url(challenge_url)
+
         # Use a plain requests session (not cloudscraper) for the Anubis flow
         anubis_session = plain_requests.Session()
         anubis_session.headers.update({
@@ -299,6 +302,14 @@ class SessionManager:
             logger.info("Injected %d Anubis cookies into session", len(cookies))
 
             resp = session.request("GET", original_url, timeout=(10, min(self.timeout, 15)))
+            try:
+                validate_response_url(resp)
+            except ValueError:
+                try:
+                    resp.close()
+                except Exception:
+                    pass
+                raise
             if not is_anubis_challenge(resp.url, resp.status_code):
                 resp.raise_for_status()
                 return resp
@@ -333,12 +344,15 @@ class SessionManager:
         import requests as plain_requests
         try:
             resp = plain_requests.head(url, timeout=(5, 5), allow_redirects=True)
+            validate_response_url(resp)
             # Anubis redirects to /.within.website/ with a 307 or 401.
             # Don't treat as Cloudflare: we handle Anubis separately in make_request.
             if is_anubis_challenge(resp.url, resp.status_code):
                 logger.info("Anubis detected via pre-flight for %s, will solve inline", url)
                 return False  # Let make_request handle it
             return self._is_cloudflare_challenge(resp)
+        except ValueError:
+            raise
         except Exception:
             # If we can't even reach the site, let the normal flow handle it
             return False
@@ -349,6 +363,11 @@ class SessionManager:
         Returns dict with keys: html, url, status, cookies, user_agent.
         """
         import requests as plain_requests
+
+        validate_target_url(
+            self.flaresolverr_url,
+            extra_allowed_hosts=self._flaresolverr_extra_hosts,
+        )
 
         try:
             logger.info(f"Calling FlareSolverr for: {url}")
@@ -361,8 +380,11 @@ class SessionManager:
                 },
                 timeout=(10, self.flaresolverr_timeout + 10),
             )
+            validate_response_url(resp, extra_allowed_hosts=self._flaresolverr_extra_hosts)
             resp.raise_for_status()
             data = resp.json()
+        except ValueError:
+            raise
         except Exception as e:
             raise CloudflareError(
                 f"FlareSolverr unreachable at {self.flaresolverr_url}: {e}. "
@@ -440,6 +462,14 @@ class SessionManager:
         session = self.get_session()
         try:
             resp = session.request("GET", url, timeout=(10, min(self.timeout, 15)))
+            try:
+                validate_response_url(resp)
+            except ValueError:
+                try:
+                    resp.close()
+                except Exception:
+                    pass
+                raise
             if not self._is_cloudflare_challenge(resp):
                 resp.raise_for_status()
                 return resp
@@ -447,6 +477,8 @@ class SessionManager:
                 resp.close()
             except Exception:
                 pass
+        except ValueError:
+            raise
         except Exception as e:
             logger.debug("Direct request with FlareSolverr cookies failed for %s: %s", url, e)
         return None
@@ -461,6 +493,7 @@ class SessionManager:
             resp = self._create_response_from_html(
                 result["html"], result["url"], result["status"]
             )
+            validate_response_url(resp)
             resp.raise_for_status()
             return resp
         finally:
@@ -570,7 +603,7 @@ class SessionManager:
 
         response = None
         try:
-            validate_target_url(url, extra_allowed_hosts=self._flaresolverr_extra_hosts)
+            validate_target_url(url)
 
             self._wait_for_rate_limit()
 
@@ -594,6 +627,15 @@ class SessionManager:
                 # Timeout likely means cloudscraper is stuck on a challenge
                 logger.warning(f"Request timed out for {url}, trying FlareSolverr")
                 return self._fallback_to_flaresolverr(url)
+
+            try:
+                validate_response_url(response)
+            except ValueError:
+                try:
+                    response.close()
+                except Exception:
+                    pass
+                raise
 
             self._maybe_cleanup_connections()
 
