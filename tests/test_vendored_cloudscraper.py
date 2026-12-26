@@ -1,21 +1,18 @@
 """Tests for the vendored cloudscraper copy in vendor/cloudscraper.
 
-main.py puts vendor/ first on sys.path, so the vendored copy is the one that runs
-in production. CI installs vendor/cloudscraper-3.0.0.zip instead, which means a
-plain ``import cloudscraper`` here would test the zip, not the vendored code.
-Load the vendored package explicitly under its own module name.
+Both main.py and tests/conftest.py put vendor/ first on sys.path so tests
+exercise the exact patched cloudscraper package that runs in production.
 """
 
 import datetime
-import importlib.util
 import ipaddress
 import ssl
-import sys
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from unittest.mock import patch
 
+import cloudscraper
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
@@ -31,21 +28,6 @@ from src.core.session_manager import (
 )
 
 VENDOR_DIR = Path(__file__).resolve().parent.parent / "vendor" / "cloudscraper"
-MODULE_NAME = "_vendored_cloudscraper"
-
-
-def _load_vendored_cloudscraper():
-    if MODULE_NAME in sys.modules:
-        return sys.modules[MODULE_NAME]
-    spec = importlib.util.spec_from_file_location(
-        MODULE_NAME,
-        VENDOR_DIR / "__init__.py",
-        submodule_search_locations=[str(VENDOR_DIR)],
-    )
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[MODULE_NAME] = module
-    spec.loader.exec_module(module)
-    return module
 
 
 def _write_localhost_self_signed_cert(directory: Path) -> tuple[Path, Path]:
@@ -83,7 +65,7 @@ def _write_localhost_self_signed_cert(directory: Path) -> tuple[Path, Path]:
 
 class TestTlsCipherRotation:
     def setup_method(self):
-        self.cloudscraper = _load_vendored_cloudscraper()
+        self.cloudscraper = cloudscraper
         assert Path(self.cloudscraper.__file__).resolve().parent == VENDOR_DIR
 
     def _assert_session_manager_adapter_settings(self, adapter, expected_backoff=RETRY_BACKOFF_FACTOR):
@@ -128,9 +110,8 @@ class TestTlsCipherRotation:
     def test_rotation_preserves_retry_and_pool_settings_across_rotations(self):
         """Rotating TLS ciphers must preserve Retry and pool settings on https://
         while closing every replaced adapter and applying the rotated suite."""
-        with patch.object(session_manager_module, "cloudscraper", self.cloudscraper):
-            sm = SessionManager()
-            session = sm._create_session()
+        sm = SessionManager()
+        session = sm._create_session()
 
         try:
             http_adapter = session.adapters["http://"]
@@ -195,8 +176,7 @@ class TestTlsCipherRotation:
         thread.start()
 
         try:
-            with patch.object(session_manager_module, "cloudscraper", self.cloudscraper), \
-                 patch.object(session_manager_module, "RETRY_BACKOFF_FACTOR", 0.01):
+            with patch.object(session_manager_module, "RETRY_BACKOFF_FACTOR", 0.01):
                 sm = SessionManager()
                 session = sm._create_session()
             try:

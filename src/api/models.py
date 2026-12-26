@@ -1,5 +1,6 @@
 """Pydantic models for API requests and responses"""
 
+import re
 from typing import List, Optional, Dict, Any
 from urllib.parse import urlparse
 
@@ -7,6 +8,8 @@ from pydantic import BaseModel, Field, field_validator
 from datetime import datetime
 
 from ..utils.url_validator import ALLOWED_HOSTS
+
+_SUBTITLE_ID_RE = re.compile(r"^[0-9]{1,20}$")
 
 
 class SearchRequest(BaseModel):
@@ -79,6 +82,14 @@ class DownloadRequest(BaseModel):
     """Request model for subtitle download"""
     subtitle_id: str = Field(..., description="Subtitle ID to download")
     download_url: str = Field(..., description="Download URL")
+
+    @field_validator("subtitle_id")
+    @classmethod
+    def validate_subtitle_id(cls, v: str) -> str:
+        cleaned = v.strip()
+        if not _SUBTITLE_ID_RE.match(cleaned):
+            raise ValueError("Invalid subtitle_id: must be numeric")
+        return cleaned
 
     @field_validator("download_url")
     @classmethod

@@ -162,7 +162,6 @@ Bazarr+ is included and already knows how to use this scraper.
 ```bash
 git clone https://github.com/LavX/opensubtitles-scraper.git
 cd opensubtitles-scraper
-pip install vendor/cloudscraper-3.0.0.zip   # vendored fork, see notes
 pip install -r requirements.txt
 cp .env.example .env   # optional
 python main.py
